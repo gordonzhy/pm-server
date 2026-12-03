@@ -6,6 +6,7 @@ jobs:
   test:
     runs-on: macos-26-intel
     strategy:
+      fail-fast: false
       matrix:
         node: [22, 24]
     steps:
@@ -18,7 +19,7 @@ jobs:
       - name: Test operations logic
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - run: npm ci --ignore-scripts
-      - run: npm test
+      - run: npm test -- --test-concurrency=2
       - run: npm pack --dry-run
   publish-next:
     needs: test
