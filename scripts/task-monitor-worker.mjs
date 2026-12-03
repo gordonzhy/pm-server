@@ -8,7 +8,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Registry, defaultStateDir } from './workbench-registry.mjs';
-import {inspectProject} from './workbench-data.mjs';
+import {inspectProject,nativeBackend} from './workbench-data.mjs';
 import {notificationConfiguration,notificationManagers,checkAutomaticNotification} from '../lib/notifications.mjs';
 
 const args = process.argv.slice(2), get = (key, fallback) => args.includes(key) ? args[args.indexOf(key) + 1] : fallback;
@@ -39,6 +39,7 @@ process.on('disconnect', stop);
 process.on('SIGTERM', stop); process.on('SIGINT', stop);
 async function inspect(project) {
   progress(`project:${project.id}`, 50000);
+  if(project.backend===nativeBackend) return {id:project.id,name:project.name,status:'WARNING',message:'project-files/1 has read-only workbench coverage; background task monitoring is unavailable'};
   // 标准CSV后端；其他后端不能猜测写入位置。
   if (path.resolve(project.csvPath) !== path.join(path.resolve(project.root), 'TASKS.csv')) return {id: project.id, name: project.name, status: 'WARNING', message: 'nonstandard CSV backend requires an adapter'};
   return new Promise(resolve => {
@@ -67,7 +68,7 @@ try {
       catch{health.confirmationWatch={state:'ERROR',diagnostics:['CONFIRMATION_CHECK_UNAVAILABLE']};}
       progress('notification-check',50000);
       const snapshots=[];
-      for(const project of state.projects){try{snapshots.push(await inspectProject(project,false));}catch{}}
+      for(const project of state.projects){if(project.backend===nativeBackend)continue;try{snapshots.push(await inspectProject(project,false));}catch{}}
       const targets=snapshots.flatMap(p=>(p.tasks||[]).filter(t=>t.status==='进行中'&&t.execution_thread_id).map(t=>({reference:t.execution_thread_id,projectRoot:p.root})));
       try{health.runtimeRecovery=await recoverCodexRuntime({targets,runtimeCsv:runtimeCsv()});}catch{health.runtimeRecovery={checked:targets.length,recovered:0,results:[{state:'UNAVAILABLE',reason:'RECOVERY_UNAVAILABLE'}]};}
       const backend=await notificationConfiguration(process.env,directory);

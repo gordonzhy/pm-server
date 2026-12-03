@@ -1,11 +1,73 @@
 import path from 'node:path';
+import os from 'node:os';
+import {execFile} from 'node:child_process';
 import {loadProjectConfig} from './project-config-v2.mjs';
 import {parse as parseLog,timing} from './task-log.mjs';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { readRepositoryFile } from './testing-dashboard.mjs';
 
 export const statuses = ['待办', '进行中', '待确认', '受阻', '已完成', '已取消'];
 const required = ['id','status','priority','boundary','title','dependencies','executor','created_at','modified_at','detail_path'];
+export const nativeBackend = 'project-files/1';
+const phaseStatus = new Map(Object.entries({proposed:'待办',planned:'待办',executing:'进行中',reviewing:'待确认',accepted:'已完成',closed:'已完成',cancelled:'已取消'}));
+
+export async function hasNativeLedger(root) {
+  try {await lstat(path.join(root,'.pm','project.yaml'));return true;}
+  catch(error) {if(error.code==='ENOENT')return false;throw error;}
+}
+
+export async function nativeSnapshot(project, token=null) {
+  const cli=process.env.PM_SERVER_PM_CLI || path.join(process.env.CODEX_HOME || path.join(os.homedir(),'.codex'),'skills','project-manager','scripts','pm-cli.mjs');
+  if(!path.isAbsolute(cli) || !(await stat(cli).catch(()=>null))?.isFile()) {
+    throw new Error('找不到支持 project-files/1 的 pm-cli；请安装兼容的 project-manager Skill 或配置 PM_SERVER_PM_CLI');
+  }
+  const request={protocol:nativeBackend,query:'snapshot',repo:project.root,projection:'private-local',snapshot_token:token,input:{}};
+  const result=await new Promise((resolve,reject)=>{
+    const child=execFile(process.execPath,[cli,'snapshot'],{timeout:10000,maxBuffer:16*1024*1024},(error,stdout)=>{
+      let output;
+      try {output=JSON.parse(stdout);} catch {reject(new Error('pm-cli 快照查询失败'));return;}
+      if(error){
+        const conflict=output?.code==='VERSION_CONFLICT' && token;
+        const message=conflict?'快照已更新，请刷新工作台后重新打开任务':output?.code==='RECOVERY_REQUIRED'?'账本需要恢复，快照暂不可读取':'pm-cli 快照查询失败';
+        reject(Object.assign(new Error(message),{httpStatus:conflict?409:503}));return;
+      }
+      resolve(output);
+    });
+    child.stdin.on('error',()=>{});
+    child.stdin.end(JSON.stringify(request));
+  });
+  const model=result?.data?.model;
+  if(result?.schema_major!=='1' || result.data?.projection!=='private-local' ||
+      typeof result.snapshot!=='string' || !result.snapshot || typeof result.source_revision!=='string' ||
+      !Number.isSafeInteger(result.generation) || typeof result.project_id!=='string' ||
+      result.project_id!==model?.project?.project_id || typeof model.project.project_name!=='string' ||
+      (project.ledgerId && project.ledgerId!==result.project_id) || !Array.isArray(model.rows) || !Array.isArray(model.tasks)) {
+    throw new Error('pm-cli 返回的账本身份或快照格式不兼容');
+  }
+  if(result.stale!==false || result.recovery_required!==false) throw new Error('账本快照已过期或需要恢复，请通过 pm-cli 检查');
+  if(token!==null && result.snapshot!==token) throw Object.assign(new Error('快照已更新，请刷新工作台后重新打开任务'),{httpStatus:409});
+  const details=new Map(model.tasks.map(detail=>[detail.work_id,detail]));
+  const ids=new Set(model.rows.map(row=>row.id));
+  const rowsCompatible=model.rows.every(row=>{
+    const detail=details.get(row.id);
+    return typeof row.id==='string' && row.id && typeof row.title==='string' && typeof row.updated_at==='string' &&
+      phaseStatus.has(row.phase) && ['enabled','paused','revoked'].includes(row.control) &&
+      Array.isArray(row.dependencies) && row.dependencies.every(id=>ids.has(id)) &&
+      detail?.project_id===result.project_id && detail.scope && Array.isArray(detail.audit);
+  });
+  if(ids.size!==model.rows.length || details.size!==model.tasks.length || details.size!==ids.size || !rowsCompatible) {
+    throw new Error('pm-cli 返回的任务索引与详情不一致');
+  }
+  const tasks=model.rows.map(row=>{
+    const lifecycle=phaseStatus.get(row.phase);
+    const status=row.control!=='enabled' && ['待办','进行中','待确认'].includes(lifecycle)?'受阻':lifecycle;
+    return {id:row.id,title:row.title,status,phase:row.phase,control:row.control,modified_at:row.updated_at,
+      priority:'',boundary:'',executor:'',created_at:'',dependencies:`[${row.dependencies.join(',')}]`,dependencyIds:row.dependencies,
+      project_id:project.id,key:`${project.id}:${row.id}`};
+  });
+  return {ledgerId:result.project_id,name:model.project.project_name,snapshot:result.snapshot,
+    source_revision:result.source_revision,generation:result.generation,tasks,details};
+}
 export function parseCsv(source) {
   const rows=[]; let row=[], field='', quoted=false, closed=false;
   source=source.replace(/^\uFEFF/,'');
@@ -63,6 +125,14 @@ export async function inspectProject(input, checkDetails=true) {
   if(!(await stat(root)).isDirectory()) throw new Error('仓库根目录不是目录');
   const csvPath=await realpath(input.csvPath);
   const relative=path.relative(root,csvPath).split(path.sep).join('/');
+  if(input.backend===nativeBackend || (relative==='TASKS.csv' && await hasNativeLedger(root))) {
+    if(relative!=='TASKS.csv') throw new Error('原生账本必须使用项目根目录的 TASKS.csv');
+    const snapshot=await nativeSnapshot({...input,root});
+    const name=String(input.name || snapshot.name || path.basename(root)).trim();
+    const group=String(input.group || '未分组').trim();
+    if(!name || name.length>100 || !group || group.length>100) throw new Error('项目名称和分组应为 1–100 个字符');
+    return {root,csvPath,csvRelative:relative,name,group,backend:nativeBackend,ledgerId:snapshot.ledgerId,tasks:snapshot.tasks,manager:null};
+  }
   const source=await readRepositoryFile(root,relative,'utf8');
   const tasks=taskRows(source);
   if(checkDetails) for(const task of tasks) await readRepositoryFile(root,task.detail_path,'utf8');
@@ -76,6 +146,10 @@ export async function inspectProject(input, checkDetails=true) {
 export async function projectSnapshot(project) {
   const loadedAt=new Date().toISOString();
   try {
+    if(project.backend===nativeBackend) {
+      const {snapshot,source_revision,generation,tasks}=await nativeSnapshot(project);
+      return {...project,available:true,loadedAt,snapshot,source_revision,generation,tasks,counts:Object.fromEntries(statuses.map(s=>[s,tasks.filter(t=>t.status===s).length]))};
+    }
     const source=await readRepositoryFile(project.root,project.csvRelative,'utf8');
     const tasks=await Promise.all(taskRows(source).map(async task=>{
       let time;

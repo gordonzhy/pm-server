@@ -138,6 +138,10 @@ Hook按当前用户权限运行，可能在Codex对话沙箱之外执行。请�
 
 `pm-server project request` 校验给定项目后立即注册；PM Skill 经理初始化调用同一公共 CLI。重复调用按 CSV 真实路径去重，不扫描磁盘、不启动服务。
 
+接入 `project-files/1` 账本前，用 `pm-server project capabilities` 确认 `workbench["project-files/1"]` 为 `read-only`。运行 `pm-server project request --repo /absolute/path/to/project`，或在工作台设置中选择项目根目录的 `TASKS.csv`。已有任务可以直接接入。工作台须以账本所有者的 OS 账号运行，准备 Node.js 22+、Python 3.10+ 及兼容的 `project-manager` Skill。服务默认查找 Codex 安装的 `scripts/pm-cli.mjs`；使用其他安装位置时，在**服务进程环境**中将 `PM_SERVER_PM_CLI` 设为可信安装的绝对脚本路径。
+
+工作台通过发布快照只读展示任务，并按列表对应的快照打开详情。快照更新时刷新列表再打开详情。原生账本的后台任务监测及宿主操作属于其他能力。
+
 在**设置 → 项目管理**中移除项目，即加入持久**黑名单**。普通请求与旧版 `--auto` 请求均不能使它重新加入，重启后也保持屏蔽。移除会断开工作台访问与后续监测，不删除项目文件或会话。**恢复连接**立即恢复并保留项目 ID；**取消屏蔽**只清除黑名单记录，允许下次请求自动加入；在设置中主动添加该项目也可恢复。
 
 工作台启动时会重新校验旧版待确认连接，有效项目直接加入；无效来源保留在**连接待重试**中，显示错误并提供重试操作。旧版移除记录继续作为黑名单。注册不等于经理接管或任务执行授权。旧版 Server 可能仍返回 `pending`，需使用该版本的确认流程或升级 Server。

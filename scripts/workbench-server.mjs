@@ -14,7 +14,7 @@ import { watch } from 'node:fs';
 import { readFile, realpath, readdir, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Registry, defaultStateDir } from './workbench-registry.mjs';
-import { taskRows, parseCsv, projectSnapshot, inspectProject } from './workbench-data.mjs';
+import { taskRows, parseCsv, projectSnapshot, inspectProject, nativeBackend, nativeSnapshot } from './workbench-data.mjs';
 import { readRepositoryFile, testingResources } from './testing-dashboard.mjs';
 
 const skillRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -22,6 +22,38 @@ const applicationRelease=JSON.parse(await readFile(path.join(skillRoot,'package.
 const escapeHtml=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const csvEncode=rows=>rows.map(row=>row.map(x=>'"'+String(x||'').replaceAll('"','""')+'"').join(',')).join('\n')+'\n';
 const uuid=/^[0-9a-f-]{36}$/;
+const nativeCopy={
+  en:{phase:'Phase',control:'Control',updated:'Updated',scope:'Scope',writes:'Allowed writes',exclusions:'Exclusions',criteria:'Acceptance criteria',dependencies:'Dependencies',audit:'Audit',evidence:'Evidence',close:'Close task detail',taskUnavailable:'Task unavailable',open:'Open the task from the workbench.',missing:'Task not found.',unavailable:'Ledger snapshot unavailable',changed:'The snapshot changed. Refresh the workbench and reopen the task.',check:'Refresh the workbench or check the ledger with pm-cli.'},
+  'zh-CN':{phase:'阶段',control:'控制状态',updated:'更新时间',scope:'范围',writes:'允许写入',exclusions:'排除项',criteria:'验收标准',dependencies:'前置任务',audit:'审计记录',evidence:'依据',close:'关闭任务详情',taskUnavailable:'任务不可用',open:'请从工作台重新打开任务。',missing:'任务不存在。',unavailable:'账本快照不可用',changed:'快照已更新，请刷新工作台后重新打开任务。',check:'请刷新工作台，或用 pm-cli 检查账本。'},
+};
+function nativePage(lang,title,body,taskDetail=false) {
+  const close=taskDetail?`<button id="native-task-close" type="button" hidden>${nativeCopy[lang].close}</button>
+    <script>
+      if (window.parent !== window) {
+        const button = document.getElementById('native-task-close');
+        const close = () => window.parent.postMessage({type:'PROJECT_MANAGER_DETAIL_CLOSE'}, location.origin);
+        button.hidden = false;
+        button.addEventListener('click', close);
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); close(); } });
+      }
+    </script>`:'';
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(title)}</title><style>body{font:1rem/1.6 system-ui;max-width:55rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}dd{margin-inline-start:1rem}li{overflow-wrap:anywhere}</style>
+    </head><body><main>${close}<h1>${escapeHtml(title)}</h1>${body}</main></body></html>`;
+}
+const nativeList=items=>items.length?`<ul>${items.map(item=>`<li>${escapeHtml(item)}</li>`).join('')}</ul>`:'<p>—</p>';
+function nativeTaskPage(lang,task,detail) {
+  const copy=nativeCopy[lang];
+  const {scope,audit}=detail;
+  const history=audit.map(event=>{
+    const changes=event.payload.map(item=>`${item.field}: ${item.value}`);
+    const evidence=event.evidence?.map(ref=>`${copy.evidence} · ${ref}`) || [];
+    return `<li><time>${escapeHtml(event.at)}</time> · ${escapeHtml(event.type)} · ${escapeHtml(event.actor)}${changes.length||evidence.length?nativeList([...changes,...evidence]):''}</li>`;
+  }).join('');
+  return nativePage(lang,`${task.id} · ${task.title}`,`<dl><dt>${copy.phase}</dt><dd>${escapeHtml(task.phase)}</dd><dt>${copy.control}</dt><dd>${escapeHtml(task.control)}</dd><dt>${copy.updated}</dt><dd>${escapeHtml(task.modified_at)}</dd></dl>
+    <h2>${copy.scope}</h2><p>${escapeHtml(scope.goal)}</p><h3>${copy.writes}</h3>${nativeList(scope.allowed_writes)}<h3>${copy.exclusions}</h3>${nativeList(scope.exclusions)}<h3>${copy.criteria}</h3>${nativeList(scope.criteria)}
+    <h2>${copy.dependencies}</h2>${nativeList(task.dependencyIds)}<h2>${copy.audit}</h2><ol>${history}</ol>`,true);
+}
 export async function startWorkbench({stateDir=defaultStateDir(),port=9999,host=process.env.WORKBENCH_HOST || '127.0.0.1',publicOrigin=process.env.WORKBENCH_PUBLIC_ORIGIN || '',runtimePath=runtimeCsv(),reconcileIntervalMs=30000,watchDirectory=watch}={}) {
   if(!['127.0.0.1','0.0.0.0'].includes(host))throw new Error('工作台监听地址只支持 127.0.0.1 或 0.0.0.0');
   if(!Number.isInteger(port)||port<0||port>65535) throw new Error('工作台端口无效');
@@ -63,6 +95,10 @@ export async function startWorkbench({stateDir=defaultStateDir(),port=9999,host=
     add(registry.directory,null,'工作台登记');
     add(path.dirname(runtimePath),'runtime','会话运行缓存');
     for(const project of state.projects) {
+      if(project.backend===nativeBackend) {
+        add(path.join(project.root,'.pm-local'),project.id,`${project.name} 的账本发布`);
+        continue;
+      }
       add(path.dirname(project.csvPath),project.id,`${project.name} 的 CSV`);
       try {
         const rows=parseCsv(await readRepositoryFile(project.root,project.csvRelative,'utf8'));
@@ -195,7 +231,7 @@ export async function startWorkbench({stateDir=defaultStateDir(),port=9999,host=
         entries.sort((a,b)=>(a.kind===b.kind?0:a.kind==='directory'?-1:1)||a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
         respond(res,200,{folder:directory,parent:path.dirname(directory),entries:entries.slice(0,1000),truncated:entries.length>1000,shortcuts:[{label:'个人文件夹',path:os.homedir()},{label:'工作目录',path:process.cwd()},{label:'磁盘',path:process.platform==='darwin'?'/Volumes':path.parse(directory).root}]});return;
       }
-      else if(url.pathname==='/api/inspect') {const p=await inspectProject(input);respond(res,200,{name:p.name,group:p.group,root:p.root,csvPath:p.csvPath,taskCount:p.tasks.length});return;}
+      else if(url.pathname==='/api/inspect') {const p=await inspectProject(input);respond(res,200,{name:p.name,group:p.group,root:p.root,csvPath:p.csvPath,backend:p.backend,taskCount:p.tasks.length});return;}
       else if(url.pathname==='/api/add') result=await registry.add(input);
       else if(url.pathname==='/api/confirm') result=await registry.confirm(input.id);
       else if(url.pathname==='/api/remove') result=await registry.remove(input.id);
@@ -255,6 +291,33 @@ export async function startWorkbench({stateDir=defaultStateDir(),port=9999,host=
         const task=view.tasks.find(task=>task.detail_path===relative);
         if(task){respond(res,200,shareDetail(task),'text/markdown; charset=utf-8',head);return;}
         respond(res,403,{error:'分享只提供去标识化进度，不提供原始资料'},undefined,head);return;
+      }
+      if(owner&&project.backend===nativeBackend) {
+        const html='text/html; charset=utf-8';
+        if(!['TASKS.html','native-task'].includes(relative)){respond(res,404,{error:'入口不存在'},undefined,head);return;}
+        const taskId=url.searchParams.get('task'), token=url.searchParams.get('snapshot');
+        const requestedLanguage=url.searchParams.get('lang') || req.headers['accept-language'] || '';
+        const lang=/^zh\b/i.test(requestedLanguage)?'zh-CN':'en';
+        const copy=nativeCopy[lang];
+        if(relative==='native-task'&&(!taskId || !token || token.length>128)) {
+          respond(res,400,nativePage(lang,copy.taskUnavailable,`<p>${copy.open}</p>`,true),html,head);return;
+        }
+        try {
+          const view=await nativeSnapshot(project,relative==='native-task'?token:null);
+          if(relative==='TASKS.html') {
+            const links=view.tasks.map(task=>{
+              const query=new URLSearchParams({task:task.id,snapshot:view.snapshot,lang});
+              return `<li><a href="native-task?${escapeHtml(query)}">${escapeHtml(`${task.id} · ${task.title}`)}</a> · ${escapeHtml(`${task.phase} / ${task.control}`)}</li>`;
+            }).join('');
+            respond(res,200,nativePage(lang,project.name,`<ul>${links}</ul>`),html,head);return;
+          }
+          const task=view.tasks.find(item=>item.id===taskId);
+          respond(res,task?200:404,task?nativeTaskPage(lang,task,view.details.get(task.id)):nativePage(lang,copy.taskUnavailable,`<p>${copy.missing}</p>`,true),html,head);
+        } catch(error) {
+          const message=error.httpStatus===409?copy.changed:copy.check;
+          respond(res,error.httpStatus||503,nativePage(lang,copy.unavailable,`<p>${message}</p>`,relative==='native-task'),html,head);
+        }
+        return;
       }
       if(relative==='TASKS.html') {
         let template=inlineTaskLog(await readFile(path.join(skillRoot,'assets/task-dashboard.html'),'utf8'));

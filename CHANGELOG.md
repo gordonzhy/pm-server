@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add read-only Workbench registration, task lists and snapshot-bound details for project-files/1 ledgers. Existing legacy CSV projects keep their existing workflow.
+
 - Batch ordinary manager reminders across turns and projects, persist bounded handling checkpoints, and back off unhandled episodes.
 
 

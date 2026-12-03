@@ -4,6 +4,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {mkdir, readFile, writeFile, rename} from 'node:fs/promises';
 import path from 'node:path';
 import {Registry} from './workbench-registry.mjs';
+import {nativeBackend} from './workbench-data.mjs';
 import {parseCsv} from './workbench-data.mjs';
 import {readRepositoryFile} from './testing-dashboard.mjs';
 import {loadProjectConfig} from './project-config-v2.mjs';
@@ -15,6 +16,7 @@ function seconds(env,key,fallback,min){const n=Number(env[key]??fallback);if(!Nu
 async function scan(directory){
  const registry=await new Registry(directory).read(), tasks=[], inactive=[], unavailable=[], diagnostics=[];
  for(const project of registry.projects){
+  if(project.backend===nativeBackend)continue;
   const projectKey=hash(JSON.stringify([project.id,project.root]));
   try{
    if(path.resolve(project.csvPath)!==path.join(path.resolve(project.root),'TASKS.csv')){diagnostics.push('UNSUPPORTED_SOURCE');unavailable.push(projectKey);continue;}

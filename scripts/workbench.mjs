@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
 import { Registry, defaultStateDir } from './workbench-registry.mjs';
-import { projectSnapshot } from './workbench-data.mjs';
+import { hasNativeLedger, projectSnapshot } from './workbench-data.mjs';
 import { loadProjectConfig, resolveProjectPaths } from './project-config-v2.mjs';
 const args=process.argv.slice(2), command=args[0], get=(key,fallback)=>args.includes(key)?args[args.indexOf(key)+1]:fallback;
 const registry=new Registry(get('--state-dir',defaultStateDir()));
@@ -10,7 +10,8 @@ try {
     // 未显式给出的 csv/name/group 从项目级配置补齐；显式参数优先。
     const repo=get('--repo');
     let csvPath=get('--csv'), name=get('--name'), group=get('--group');
-    if(repo && (!csvPath || !name || !group)) {
+    const native=repo && (!csvPath || path.resolve(csvPath)===path.resolve(repo,'TASKS.csv')) && await hasNativeLedger(repo);
+    if(repo && !native && (!csvPath || !name || !group)) {
       const loaded=await loadProjectConfig(repo);
       if(loaded.found) {
         if(!loaded.ok) throw new Error(`project-manager.config.json 无效：${loaded.errors.join('；')}`);

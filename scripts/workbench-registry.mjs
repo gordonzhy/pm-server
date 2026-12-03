@@ -8,6 +8,9 @@ import { inspectProject } from './workbench-data.mjs';
 export {stateDir as defaultStateDir} from '../lib/paths.mjs';
 import {stateDir as defaultStateDir} from '../lib/paths.mjs';
 const empty=()=>({version:1,revision:0,projects:[],pending:[],removed:[]});
+function sourceFields({name,group,root,csvPath,csvRelative,backend,ledgerId}) {
+  return {name,group,root,csvPath,csvRelative,...(backend?{backend,ledgerId}:{})};
+}
 export class Registry {
   constructor(directory=defaultStateDir()) { this.directory=path.resolve(directory); this.file=path.join(this.directory,'registry.json'); }
   async read() {
@@ -33,7 +36,7 @@ export class Registry {
   }
   async request(input) {
     const inspected=await inspectProject(input);
-    const project={id:randomUUID(),name:inspected.name,group:inspected.group,root:inspected.root,csvPath:inspected.csvPath,csvRelative:inspected.csvRelative};
+    const project={id:randomUUID(),...sourceFields(inspected)};
     return this.mutate(state=>{
       const active=state.projects.find(x=>x.csvPath===project.csvPath);
       if(active) return {state:'registered',project:active};
@@ -59,7 +62,7 @@ export class Registry {
         try {
           const inspected=await inspectProject(pending);
           const {registrationError,...project}=pending;
-          state.projects.push({...project,name:inspected.name,group:inspected.group,root:inspected.root,csvPath:inspected.csvPath,csvRelative:inspected.csvRelative,registeredAt:new Date().toISOString()});
+          state.projects.push({...project,...sourceFields(inspected),registeredAt:new Date().toISOString()});
         } catch(error) {remaining.push({...pending,registrationError:error.message});}
       }
       state.pending=remaining;
@@ -71,7 +74,7 @@ export class Registry {
       const active=state.projects.find(x=>x.csvPath===inspected.csvPath);
       if(active) return active;
       const old=state.pending.find(x=>x.csvPath===inspected.csvPath) || state.removed.find(x=>x.csvPath===inspected.csvPath);
-      const project={id:old?.id || randomUUID(),name:inspected.name,group:inspected.group,root:inspected.root,csvPath:inspected.csvPath,csvRelative:inspected.csvRelative,registeredAt:new Date().toISOString()};
+      const project={id:old?.id || randomUUID(),...sourceFields(inspected),registeredAt:new Date().toISOString()};
       state.projects.push(project);
       state.pending=state.pending.filter(x=>x.csvPath!==project.csvPath);
       state.removed=state.removed.filter(x=>x.csvPath!==project.csvPath);
@@ -84,9 +87,9 @@ export class Registry {
       const pending=state.pending.find(x=>x.id===id);
       if(!pending) throw new Error('注册申请不存在或已处理');
       if(state.removed.some(x=>x.csvPath===pending.csvPath))throw new Error('项目在黑名单中，请先恢复连接');
-      await inspectProject(pending);
+      const inspected=await inspectProject(pending);
       const {registrationError,...source}=pending;
-      const project={...source,registeredAt:new Date().toISOString()};
+      const project={...source,...(inspected.backend?sourceFields(inspected):{}),registeredAt:new Date().toISOString()};
       state.projects.push(project); state.pending=state.pending.filter(x=>x.id!==id); state.removed=state.removed.filter(x=>x.csvPath!==project.csvPath);
       return project;
     });
@@ -122,9 +125,9 @@ export class Registry {
     return this.mutate(async state=>{
       const removed=state.removed.find(x=>x.id===id);
       if(!removed) throw new Error('最近移除的项目不存在');
-      await inspectProject(removed);
-      const {removedAt,...project}=removed;
-      project.registeredAt=new Date().toISOString();
+      const inspected=await inspectProject(removed);
+      const {removedAt,...source}=removed;
+      const project={...source,...(inspected.backend?sourceFields(inspected):{}),registeredAt:new Date().toISOString()};
       state.projects.push(project); state.removed=state.removed.filter(x=>x.id!==id); state.pending=state.pending.filter(x=>x.id!==id);
       return project;
     });

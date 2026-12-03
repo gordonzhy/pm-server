@@ -48,6 +48,7 @@ function visibleTasks(){
   }).filter(t=>matchesColumnFilters(t,columnFilters));
 }
 function badge(status,posture=''){return `<span class="badge" data-status="${esc(status)}" data-posture="${esc(posture)}">${esc(tr(status))}</span>`;}
+function nativeLifecycle(task){return task.phase?`<small class="muted"> ${esc(task.phase)} / ${esc(task.control)}</small>`:'';}
 const notifications=createWorkbenchNotifications({openSettings,openTask:openDetail});
 const onboarding=createWorkbenchOnboarding({api,openSettings,owner});
 function renderScope(){
@@ -89,7 +90,7 @@ function tableCell(task,column){
   const value=columnValue(task,column.key);
   if(column.key==='id'||column.key==='title')return `<button data-task="${esc(task.key)}">${esc(value)}</button>${column.key==='title'?`<div class="mobile-task-context"><span>${esc(task.id)}</span><button class="source-label" style="--project-accent:${projectAccent(task.project_id)}" data-open-project="${task.project_id}" title="${esc(task.project.csvPath)}"><i class="project-dot" aria-hidden="true"></i>${esc(task.project.name)}</button></div>`:''}`;
   if(column.key==='source_project')return `<button class="source-label" style="--project-accent:${projectAccent(task.project_id)}" data-open-project="${task.project_id}" title="${esc(task.project.csvPath)}"><i class="project-dot" aria-hidden="true"></i>${esc(value)}</button>`;
-  if(column.key==='status')return badge(task.status,task.posture);
+  if(column.key==='status')return badge(task.status,task.posture)+nativeLifecycle(task);
   if(column.key==='task_type')return typeTag(task.task_type);
   if(column.key==='dependencies')return dependencyChips(task);
   if(column.key==='priority')return `<span class="priority-label" data-priority="${esc(value)}">${esc(value)}</span>`;
@@ -141,7 +142,20 @@ function refresh(ids=null){
   });return refreshChain;
 }
 async function mutate(endpoint,input){if(busy)return null;busy=true;try{const result=await api(endpoint,input);await refresh();return result;}finally{busy=false;}}
-function openDetail(id,task=null){hideGraphCard(true);const project=state.projects.find(p=>p.id===id);if(!project)return;if(!task){window.open(`/projects/${id}/TASKS.html`,'_blank','noopener');return;}$('task-title').textContent=task?`${project.name} · ${task.id}`:ui`${project.name} · 项目详情`;$('task-dialog').dataset.project=id;$('task-frame').src=`/projects/${id}/TASKS.html${task?'?embed=detail&task='+encodeURIComponent(task.id):''}`;$('task-dialog').showModal();}
+function openDetail(id,task=null){
+  hideGraphCard(true);
+  const project=state.projects.find(p=>p.id===id);
+  if(!project)return;
+  const native=project.backend==='project-files/1';
+  const lang=locale();
+  if(!task){window.open(`/projects/${id}/TASKS.html${native?'?'+new URLSearchParams({lang}):''}`,'_blank','noopener');return;}
+  $('task-title').textContent=`${project.name} · ${task.id}`;
+  $('task-dialog').dataset.project=id;
+  $('task-frame').src=native
+    ?`/projects/${id}/native-task?${new URLSearchParams({task:task.id,snapshot:project.snapshot,lang})}`
+    :`/projects/${id}/TASKS.html?embed=detail&task=${encodeURIComponent(task.id)}`;
+  $('task-dialog').showModal();
+}
 let settingsView='projects';
 function selectSettingsView(view,focus=false){
   const requested=$('settings-nav').querySelector(`[data-settings-view="${view}"]`);const button=requested&&!requested.hidden?requested:$('settings-nav').querySelector('[data-settings-view]:not([hidden])');if(!button)return;settingsView=button.dataset.settingsView;
@@ -215,6 +229,12 @@ async function showGraphCard(key,pin=false){
   $('graph-card-meta').innerHTML=ui`<h3>${esc(task.title)}</h3><div class="card-tags">${badge(task.status,task.posture)}${typeTag(task.task_type)}<span class="priority-label">${esc(task.priority)}</span></div><p>负责人：${esc(task.executor||tr('未登记'))}</p><p>前置任务：${esc((task.dependencyIds||[]).join('、')||tr('无'))}</p><p>更新时间：${esc(task.modified_at)}</p>${task.status==='待办'?`<p class="posture-label" data-posture="${task.posture}">${task.posture==='ready'?tr('任务依赖已完成；派发前仍须核对授权和真实阻碍。'):tr('等待前置任务完成。')}</p>`:''}`;
   graphPreviewTiming=null;$('graph-card-time').textContent=tr('正在读取活动时间轴…');
   $('graph-card-detail').textContent=tr('正在读取任务详情…');$('graph-card').hidden=false;highlightTask(key);positionGraphCard();
+  if(task.phase){
+    $('graph-card-time').textContent='';
+    $('graph-card-detail').textContent=`${task.phase} / ${task.control}`;
+    positionGraphCard();
+    return;
+  }
   const cacheKey=`${key}\n${task.detail_path}\n${task.modified_at}`;
   try{
     if(!graphDetailCache.has(cacheKey))graphDetailCache.set(cacheKey,fetch(`/projects/${task.project_id}/${task.detail_path.split('/').map(encodeURIComponent).join('/')}`,{cache:'no-store'}).then(async response=>{if(!response.ok)throw new Error(`HTTP ${response.status}`);return response.text();}));
