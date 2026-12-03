@@ -1,9 +1,9 @@
-import {t as tr,ui,locale,message,enumLabel} from './i18n.mjs';
+import {t as tr,ui,locale,message,enumLabel,nativePhases,isNativeTask,taskStatusLabel,controlLabel,statusFilterValue} from './i18n.mjs';
 'use strict';
 import {createGraphMinimap} from './workbench-minimap.mjs';
 import {createWorkbenchOnboarding} from './workbench-onboarding.mjs';
 import {createWorkbenchNotifications} from './workbench-notifications.mjs';
-import {taskPosture,buildDependencyGraph,renderDependencyGraph} from './workbench-graph.mjs';
+import {taskPosture,statusMatches,buildDependencyGraph,renderDependencyGraph,fitGraphText} from './workbench-graph.mjs';
 import {defaultColumns,tableColumns,columnValue,matchesColumnFilters,sortTableTasks} from './workbench-table.mjs';
 const $=id=>document.getElementById(id),esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const owner=document.body.dataset.access==='owner';
@@ -40,15 +40,31 @@ function allViewTasks(){return activeProjects().flatMap(project=>{const byId=new
 function visibleTasks(){
   const keyword=$('keyword').value.trim().toLocaleLowerCase(locale()),status=$('status').value,priority=$('priority').value,type=$('task-type').value;
   return allViewTasks().filter(t=>{
-    if(status==='active'&&['已完成','已取消'].includes(t.status))return false;
-    if(['ready','waiting'].includes(status)){if(t.posture!==status)return false;}else if(status!=='active'&&status!=='all'&&t.status!==status)return false;
+    if(!statusMatches(t,status))return false;
     if(priority&&t.priority!==priority)return false;
     if(type&&(t.task_type||'未分类')!==type)return false;
     return !keyword||[t.project.name,t.project.group,t.id,t.title,t.boundary,t.executor,t.task_type].join(' ').toLocaleLowerCase(locale()).includes(keyword);
   }).filter(t=>matchesColumnFilters(t,columnFilters));
 }
-function badge(status,posture=''){return `<span class="badge" data-status="${esc(status)}" data-posture="${esc(posture)}">${esc(tr(status))}</span>`;}
-function nativeLifecycle(task){return task.phase?`<small class="muted"> ${esc(task.phase)} / ${esc(task.control)}</small>`:'';}
+function badge(task){
+  const control=isNativeTask(task)&&['paused','revoked'].includes(task.control)?` <small class="muted">${esc(controlLabel(task.control))}</small>`:'';
+  return `<span class="badge" data-status="${esc(task.status)}" data-posture="${esc(task.posture)}">${esc(taskStatusLabel(task.status))}</span>${control}`;
+}
+const legacyStates=['待确认','进行中','受阻','待办','已完成','已取消'];
+const baseStatusLabels={active:'未终结',all:'全部任务',ready:'可开始',waiting:'等待依赖'};
+const statusFilterLabel=value=>Object.hasOwn(baseStatusLabels,value)?tr(baseStatusLabels[value]):taskStatusLabel(value);
+function renderStatusFilter(value) {
+  const projects=activeProjects();
+  const native=projects.some(p=>p.backend==='project-files/1');
+  const legacy=projects.some(p=>p.backend!=='project-files/1');
+  const legacyOptions=legacy?legacyStates.filter(key=>!native||statusFilterValue(key)===key):[];
+  const options=['active','all','ready','waiting',...legacyOptions,...(native?nativePhases:[])];
+  const select=$('status');
+  if(options.join(',')!==Array.from(select.options,option=>option.value).join(','))select.replaceChildren(...options.map(key=>new Option(statusFilterLabel(key),key)));
+  const equivalent=key=>options.find(option=>statusFilterValue(option)===statusFilterValue(key));
+  select.value=equivalent(value)||'active';
+  if(columnFilters.status&&!equivalent(columnFilters.status))delete columnFilters.status;
+}
 const notifications=createWorkbenchNotifications({openSettings,openTask:openDetail});
 const onboarding=createWorkbenchOnboarding({api,openSettings,owner});
 function renderScope(){
@@ -60,7 +76,14 @@ function renderScope(){
 
 function renderSummary(){
   const projects=activeProjects(),good=projects.filter(p=>p.available),tasks=allViewTasks();
-  $('summary').innerHTML=[['待确认','confirm','待确认','需要你作出决定'],['进行中','active','进行中','执行或核验中'],['可开始','ready','ready','待办且任务依赖已完成'],['等待依赖','waiting','waiting','待办且前置任务未完成'],['受阻','blocked','受阻','存在明确阻碍'],['未终结','all','active','所选项目全部未终结任务']].map(([label,kind,value,hint])=>`<button class="metric ${kind}" title="${esc(tr(hint))}" data-status-filter="${value}" aria-pressed="${$('status').value===value}"><span>${tr(label)}</span><strong>${tasks.filter(t=>value==='active'?!['已完成','已取消'].includes(t.status):['ready','waiting'].includes(value)?t.posture===value:t.status===value).length}</strong><span class="metric-hint">${tr(hint)}</span></button>`).join('');
+  const metrics=[];
+  const legacy=projects.some(p=>p.backend!=='project-files/1');
+  if(legacy)metrics.push(['待确认','confirm'],['进行中','active']);
+  if(projects.some(p=>p.backend==='project-files/1'))metrics.push(['reviewing','confirm'],['executing','active'],['completed','completed']);
+  metrics.push(['ready','ready']);
+  if(legacy)metrics.push(['waiting','waiting'],['受阻','blocked']);
+  metrics.push(['active','all']);
+  $('summary').innerHTML=metrics.map(([value,kind])=>`<button class="metric ${kind}" data-status="${value}" data-posture="${kind}" data-status-filter="${value}" aria-pressed="${$('status').value===value}"><span>${statusFilterLabel(value)}</span><strong>${tasks.filter(t=>statusMatches(t,value)).length}</strong></button>`).join('');
   $('coverage').textContent=ui`已选择 ${projects.length} 个项目 · 成功读取 ${good.length}/${projects.length}${good.length<projects.length?tr(' · 当前汇总不完整'):''}`;
   const warnings=[...projects.filter(p=>!p.available).map(p=>ui`${p.name}：读取失败，未计入汇总（${message(p.error)}）`),...(state.watchWarnings||[])];
   $('read-warnings').hidden=!warnings.length;$('read-warnings').textContent=warnings.join('；');
@@ -75,26 +98,39 @@ function renderSettings(){
 }
 
 function typeTag(type){const value=type||'未分类';return `<span class="type-tag" data-type="${esc(value)}">${esc(tr(value))}</span>`;}
-function dependencyChips(t){return (t.dependencyIds||[]).map(id=>{const dependency=t.project.tasks.find(item=>item.id===id);return ui`<button class="dependency-chip" data-status="${esc(tr(dependency?.status||'未知'))}" data-posture="${dependency?taskPosture(dependency,t.project.tasks):''}" data-task="${esc(t.project_id+':'+id)}" title="前置任务：${esc(dependency?.title||id)} · ${esc(tr(dependency?.status||'未知'))}">${esc(id)}</button>`;}).join(' ')||'<span class="muted small">无</span>';}
+function dependencyChips(t){return (t.dependencyIds||[]).map(id=>{const dependency=t.project.tasks.find(item=>item.id===id);return ui`<button class="dependency-chip" data-status="${esc(dependency?.status||'未知')}" data-posture="${dependency?taskPosture(dependency,t.project.tasks):''}" data-task="${esc(t.project_id+':'+id)}" title="前置任务：${esc(dependency?.title||id)} · ${esc(taskStatusLabel(dependency?.status||'未知'))}">${esc(id)}</button>`;}).join(' ')||'<span class="muted small">无</span>';}
+function columnLabel(key,value) {
+  if(key==='status')return taskStatusLabel(value);
+  if(key==='task_posture')return ['paused','revoked'].includes(value)?controlLabel(value):taskStatusLabel(value);
+  if(key==='control')return controlLabel(value);
+  return key==='task_type'?tr(value):value;
+}
 function filterOptions(column){
   const all=allViewTasks();
   if(column.key==='source_project')return state.projects.map(p=>({value:p.id,label:p.name,title:p.csvPath}));
-  return [...new Set(all.map(t=>columnValue(t,column.key)))].filter(Boolean).sort(collator.compare).map(value=>({value,label:value}));
+  const values=all.map(t=>columnValue(t,column.key));
+  if(['status','task_posture'].includes(column.key)&&all.some(isNativeTask))return filterValues(values.map(statusFilterValue));
+  return filterValues(values);
 }
+const filterValues=values=>[...new Set(values)].filter(Boolean).sort(collator.compare).map(value=>({value,label:value}));
 function columnControl(column){
-  const value=columnFilters[column.key]||'';
-  if(column.kind==='category')return ui`<select data-column-filter="${esc(column.key)}" aria-label="${esc(tr('筛选'))} ${esc(column.label)}"><option value="">全部</option>${filterOptions(column).map(option=>`<option value="${esc(option.value)}" title="${esc(option.title||option.label)}" ${option.value===value?'selected':''}>${esc(['status','task_type','task_posture'].includes(column.key)?tr(option.label):option.label)}</option>`).join('')}</select>`;
+  let value=columnFilters[column.key]||'';
+  if(column.kind==='category'){
+    const options=filterOptions(column);
+    if(['status','task_posture'].includes(column.key))value=options.find(option=>statusFilterValue(option.value)===statusFilterValue(value))?.value||'';
+    return ui`<select data-column-filter="${esc(column.key)}" aria-label="${esc(tr('筛选'))} ${esc(column.label)}"><option value="">全部</option>${options.map(option=>`<option value="${esc(option.value)}" title="${esc(option.title||columnLabel(column.key,option.label))}" ${option.value===value?'selected':''}>${esc(columnLabel(column.key,option.label))}</option>`).join('')}</select>`;
+  }
   return ui`<input type="search" data-column-filter="${esc(column.key)}" aria-label="${esc(tr('筛选'))} ${esc(column.label)}" placeholder="${column.kind==='date'?tr('日期或时间'):tr('包含…')}" value="${esc(value)}">`;
 }
 function tableCell(task,column){
   const value=columnValue(task,column.key);
   if(column.key==='id'||column.key==='title')return `<button data-task="${esc(task.key)}">${esc(value)}</button>${column.key==='title'?`<div class="mobile-task-context"><span>${esc(task.id)}</span><button class="source-label" style="--project-accent:${projectAccent(task.project_id)}" data-open-project="${task.project_id}" title="${esc(task.project.csvPath)}"><i class="project-dot" aria-hidden="true"></i>${esc(task.project.name)}</button></div>`:''}`;
   if(column.key==='source_project')return `<button class="source-label" style="--project-accent:${projectAccent(task.project_id)}" data-open-project="${task.project_id}" title="${esc(task.project.csvPath)}"><i class="project-dot" aria-hidden="true"></i>${esc(value)}</button>`;
-  if(column.key==='status')return badge(task.status,task.posture)+nativeLifecycle(task);
+  if(column.key==='status')return badge(task);
   if(column.key==='task_type')return typeTag(task.task_type);
   if(column.key==='dependencies')return dependencyChips(task);
   if(column.key==='priority')return `<span class="priority-label" data-priority="${esc(value)}">${esc(value)}</span>`;
-  if(column.key==='task_posture')return `<span class="posture-label" data-posture="${task.posture}">${esc(tr(value))}</span>`;
+  if(column.key==='task_posture')return `<span class="posture-label" data-posture="${task.posture}">${esc(columnLabel(column.key,value))}</span>`;
   if(column.kind==='date'){const date=new Date(value);return `<span title="${esc(value)}">${Number.isNaN(date.getTime())?'—':esc(date.toLocaleString(locale(),{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}))}</span>`;}
   return `<span class="cell-value" title="${esc(value)}">${esc(value||'—')}</span>`;
 }
@@ -126,6 +162,7 @@ function renderContent(){
 }
 
 function render(){
+  renderStatusFilter(firstRender?preferences.status:$('status').value);
   const currentPriority=firstRender?(preferences.priority||''):$('priority').value;firstRender=false;
   $('priority').innerHTML=tr('<option value="">全部</option>')+[...new Set(state.projects.flatMap(p=>p.tasks.map(t=>t.priority)))].sort(collator.compare).map(p=>`<option>${esc(p)}</option>`).join('');$('priority').value=currentPriority;
   renderScope();renderSummary();renderSettings();renderColumnSettings();renderContent();
@@ -152,7 +189,7 @@ function openDetail(id,task=null){
   $('task-title').textContent=`${project.name} · ${task.id}`;
   $('task-dialog').dataset.project=id;
   $('task-frame').src=native
-    ?`/projects/${id}/native-task?${new URLSearchParams({task:task.id,snapshot:project.snapshot,lang})}`
+    ?`/projects/${id}/${owner?'native-task':'TASKS.html'}?${new URLSearchParams(owner?{task:task.id,snapshot:project.snapshot,lang}:{task:task.id,lang})}`
     :`/projects/${id}/TASKS.html?embed=detail&task=${encodeURIComponent(task.id)}`;
   $('task-dialog').showModal();
 }
@@ -211,7 +248,15 @@ function setGraphExpanded(expanded){$('graph-body').hidden=!expanded;$('graph-to
 function renderGraph(tasks){
   try{
     graphModel=buildDependencyGraph(tasks);minimap.render(graphModel);renderDependencyGraph($('dependency-graph'),graphModel);$('graph-lanes').innerHTML=graphModel.lanes.map(lane=>`<div class="graph-lane-backdrop" style="--project-accent:${lane.accent};top:${lane.top/graphModel.height*100}%;height:${lane.height/graphModel.height*100}%"></div>`).join('');applyGraphZoom();
-    $('status-legend').innerHTML=[['待确认','待确认',''],['进行中','进行中',''],['可开始','待办','ready'],['等待依赖','待办','waiting'],['受阻','受阻',''],['已完成','已完成',''],['已取消','已取消','']].map(([label,status,posture])=>`<button class="badge legend-item" data-status="${status}" data-posture="${posture}" data-legend-status="${posture||status}">${tr(label)}</button>`).join('');
+    const projects=activeProjects(),native=projects.some(p=>p.backend==='project-files/1'),legacy=projects.some(p=>p.backend!=='project-files/1');
+    const legend=[
+      ...(legacy?[['待确认','待确认',''],['进行中','进行中','']]:[]),
+      ...(native?[['reviewing','reviewing',''],['executing','executing','']]:[]),
+      ['可开始','待办','ready'],['等待依赖','待办','waiting'],
+      ...(legacy?[['受阻','受阻','']]:[]),
+      ...(native?[['completed','completed',''],['cancelled','cancelled','']]:[['已完成','已完成',''],['已取消','已取消','']]),
+    ];
+    $('status-legend').innerHTML=legend.map(([label,status,posture])=>`<button class="badge legend-item" data-status="${status}" data-posture="${posture}" data-legend-status="${posture||status}">${statusFilterLabel(label)}</button>`).join('');
     $('graph-count').textContent=ui`筛选结果 ${tasks.length} 项 · ${graphModel.lanes.length} 个项目 · ${graphModel.edges.length} 条可见依赖；图随页面完整向下展开，列表按页显示同一筛选结果。`;
     $('graph-body').hidden=preferences.graphExpanded===false;$('graph-toggle').setAttribute('aria-expanded',String(!$('graph-body').hidden));$('graph-toggle').textContent=$('graph-body').hidden?tr('展开'):tr('收起');
     if(graphCardKey){if(graphModel.byKey.has(graphCardKey)&&graphPinned)showGraphCard(graphCardKey,true);else hideGraphCard(true);}
@@ -226,12 +271,17 @@ async function showGraphCard(key,pin=false){
   if(graphPinned&&!pin&&graphCardKey!==key)return;
   const task=graphModel.byKey.get(key);if(!task)return;clearTimeout(graphHideTimer);graphCardKey=key;graphPinned=pin;const request=++graphRequest;
   $('graph-card').style.setProperty('--project-accent',projectAccent(task.project_id));$('graph-card-title').textContent=`${task.project.name} · ${task.id}`;$('graph-card-open').dataset.task=key;
-  $('graph-card-meta').innerHTML=ui`<h3>${esc(task.title)}</h3><div class="card-tags">${badge(task.status,task.posture)}${typeTag(task.task_type)}<span class="priority-label">${esc(task.priority)}</span></div><p>负责人：${esc(task.executor||tr('未登记'))}</p><p>前置任务：${esc((task.dependencyIds||[]).join('、')||tr('无'))}</p><p>更新时间：${esc(task.modified_at)}</p>${task.status==='待办'?`<p class="posture-label" data-posture="${task.posture}">${task.posture==='ready'?tr('任务依赖已完成；派发前仍须核对授权和真实阻碍。'):tr('等待前置任务完成。')}</p>`:''}`;
+  $('graph-card-meta').innerHTML=ui`<h3>${esc(task.title)}</h3><div class="card-tags">${badge(task)}${typeTag(task.task_type)}<span class="priority-label">${esc(task.priority)}</span></div><p>负责人：${esc(task.executor||tr('未登记'))}</p><p>前置任务：${esc((task.dependencyIds||[]).join('、')||tr('无'))}</p><p>更新时间：${esc(task.modified_at)}</p>${task.status==='待办'?`<p class="posture-label" data-posture="${task.posture}">${task.posture==='ready'?tr('任务依赖已完成；派发前仍须核对授权和真实阻碍。'):tr('等待前置任务完成。')}</p>`:''}`;
   graphPreviewTiming=null;$('graph-card-time').textContent=tr('正在读取活动时间轴…');
   $('graph-card-detail').textContent=tr('正在读取任务详情…');$('graph-card').hidden=false;highlightTask(key);positionGraphCard();
-  if(task.phase){
+  const ready=task.posture==='ready';
+  const postureText=isNativeTask(task)?(ready?'可开始':'等待依赖'):(ready?'任务依赖已完成；派发前仍须核对授权和真实阻碍。':'等待前置任务完成。');
+  $('graph-card-meta').innerHTML=ui`<h3>${esc(task.title)}</h3><div class="card-tags">${badge(task)}${typeTag(task.task_type)}<span class="priority-label">${esc(task.priority)}</span></div><p>负责人：${esc(task.executor||tr('未登记'))}</p><p>前置任务：${esc((task.dependencyIds||[]).join('、')||tr('无'))}</p><p>更新时间：${esc(task.modified_at)}</p>${['ready','waiting'].includes(task.posture)?`<p class="posture-label" data-posture="${task.posture}">${tr(postureText)}</p>`:''}`;
+  graphPreviewTiming=null;$('graph-card-time').textContent=tr('正在读取活动时间轴…');
+  $('graph-card-detail').textContent=tr('正在读取任务详情…');$('graph-card').hidden=false;highlightTask(key);positionGraphCard();
+  if(isNativeTask(task)){
     $('graph-card-time').textContent='';
-    $('graph-card-detail').textContent=`${task.phase} / ${task.control}`;
+    $('graph-card-detail').textContent='';
     positionGraphCard();
     return;
   }

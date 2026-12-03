@@ -1,4 +1,5 @@
-import {t as tr,ui,locale,message,enumLabel} from './i18n.mjs';
+import {t as tr,ui,locale,message,enumLabel,isNativeTask,phaseLabel} from './i18n.mjs';
+const awaitingReview=task=>isNativeTask(task)?task.phase==='reviewing'&&task.control==='enabled'&&!task.reviewPassed:task.status==='待确认';
 // Workbench notifications cover all connected sources, independent of display filters.
 export function createWorkbenchNotifications({openSettings,openTask}) {
   const $=id=>document.getElementById(id),pendingKey='project-manager-workbench:pending-notified:v1';
@@ -7,7 +8,7 @@ export function createWorkbenchNotifications({openSettings,openTask}) {
   const permission=()=>!('Notification' in window)?'unsupported':!isSecureContext?'insecure':Notification.permission;
   const load=key=>{try{const value=JSON.parse(localStorage.getItem(key)||'[]');return new Set(Array.isArray(value)?value:[]);}catch{return new Set();}};
   const save=(key,values)=>{try{localStorage.setItem(key,JSON.stringify([...values]));}catch{}};
-  function entries(){return snapshot.projects.filter(p=>p.available).flatMap(p=>p.tasks.filter(t=>t.status==='待确认').map(t=>({project:p,task:t})));}
+  function entries(){return snapshot.projects.filter(p=>p.available).flatMap(p=>p.tasks.filter(awaitingReview).map(t=>({project:p,task:t})));}
   function render(){
     const tasks=entries(),count=tasks.length+snapshot.pending.length;
     $('notification-count').textContent=count;$('notification-count').hidden=!count;
@@ -36,10 +37,11 @@ export function createWorkbenchNotifications({openSettings,openTask}) {
     snapshot=value;ready=true;
     // Preserve unavailable sources' deduplication state; missing data is not a state transition.
     for(const p of snapshot.projects.filter(p=>p.available)){
-      const key=`task-dashboard:confirm-notified:v1:/projects/${p.id}/TASKS.html`,current=p.tasks.filter(t=>t.status==='待确认'),ids=new Set(current.map(t=>t.id));
+      const key=`task-dashboard:confirm-notified:v1:/projects/${p.id}/TASKS.html`,current=p.tasks.filter(awaitingReview),ids=new Set(current.map(t=>t.id));
       const saved=new Set([...load(key)].filter(id=>ids.has(id)));save(key,saved);
       const fresh=current.filter(t=>!saved.has(t.id));
-      if(enabled&&permission()==='granted'&&fresh.length)send(ui`${p.name} · ${fresh.length} 项任务待确认`,fresh.slice(0,5).map(t=>`${t.id} ${t.title}`).join('、'),key,fresh.map(t=>t.id),()=>openSettings('notifications'));
+      const title=p.backend==='project-files/1'?`${p.name} · ${phaseLabel('reviewing')} (${fresh.length})`:ui`${p.name} · ${fresh.length} 项任务待确认`;
+      if(enabled&&permission()==='granted'&&fresh.length)send(title,fresh.slice(0,5).map(t=>`${t.id} ${t.title}`).join('、'),key,fresh.map(t=>t.id),()=>openSettings('notifications'));
     }
     const pendingIds=new Set(snapshot.pending.map(p=>p.id)),seen=new Set([...load(pendingKey)].filter(id=>pendingIds.has(id)));save(pendingKey,seen);
     const fresh=snapshot.pending.filter(p=>!seen.has(p.id));

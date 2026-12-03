@@ -15,6 +15,7 @@ import { readFile, realpath, readdir, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Registry, defaultStateDir } from './workbench-registry.mjs';
 import { taskRows, parseCsv, projectSnapshot, inspectProject, nativeBackend, nativeSnapshot } from './workbench-data.mjs';
+import { controlLabel, phaseLabel } from '../assets/i18n.mjs';
 import { readRepositoryFile, testingResources } from './testing-dashboard.mjs';
 
 const skillRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -23,8 +24,8 @@ const escapeHtml=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 const csvEncode=rows=>rows.map(row=>row.map(x=>'"'+String(x||'').replaceAll('"','""')+'"').join(',')).join('\n')+'\n';
 const uuid=/^[0-9a-f-]{36}$/;
 const nativeCopy={
-  en:{phase:'Phase',control:'Control',updated:'Updated',scope:'Scope',writes:'Allowed writes',exclusions:'Exclusions',criteria:'Acceptance criteria',dependencies:'Dependencies',audit:'Audit',evidence:'Evidence',close:'Close task detail',taskUnavailable:'Task unavailable',open:'Open the task from the workbench.',missing:'Task not found.',unavailable:'Ledger snapshot unavailable',changed:'The snapshot changed. Refresh the workbench and reopen the task.',check:'Refresh the workbench or check the ledger with pm-cli.'},
-  'zh-CN':{phase:'阶段',control:'控制状态',updated:'更新时间',scope:'范围',writes:'允许写入',exclusions:'排除项',criteria:'验收标准',dependencies:'前置任务',audit:'审计记录',evidence:'依据',close:'关闭任务详情',taskUnavailable:'任务不可用',open:'请从工作台重新打开任务。',missing:'任务不存在。',unavailable:'账本快照不可用',changed:'快照已更新，请刷新工作台后重新打开任务。',check:'请刷新工作台，或用 pm-cli 检查账本。'},
+  en:{phase:'Phase',reviewDecision:'Review decision',pass:'Passed',control:'Control',updated:'Updated',scope:'Scope',writes:'Allowed writes',exclusions:'Exclusions',criteria:'Acceptance criteria',dependencies:'Dependencies',audit:'Audit',evidence:'Evidence',close:'Close task detail',taskUnavailable:'Task unavailable',open:'Open the task from the workbench.',missing:'Task not found.',unavailable:'Ledger snapshot unavailable',changed:'The snapshot changed. Refresh the workbench and reopen the task.',check:'Refresh the workbench or check the ledger with pm-cli.'},
+  'zh-CN':{phase:'阶段',reviewDecision:'验收决定',pass:'通过',control:'控制状态',updated:'更新时间',scope:'范围',writes:'允许写入',exclusions:'排除项',criteria:'验收标准',dependencies:'前置任务',audit:'审计记录',evidence:'依据',close:'关闭任务详情',taskUnavailable:'任务不可用',open:'请从工作台重新打开任务。',missing:'任务不存在。',unavailable:'账本快照不可用',changed:'快照已更新，请刷新工作台后重新打开任务。',check:'请刷新工作台，或用 pm-cli 检查账本。'},
 };
 function nativePage(lang,title,body,taskDetail=false) {
   const close=taskDetail?`<button id="native-task-close" type="button" hidden>${nativeCopy[lang].close}</button>
@@ -42,15 +43,25 @@ function nativePage(lang,title,body,taskDetail=false) {
     </head><body><main>${close}<h1>${escapeHtml(title)}</h1>${body}</main></body></html>`;
 }
 const nativeList=items=>items.length?`<ul>${items.map(item=>`<li>${escapeHtml(item)}</li>`).join('')}</ul>`:'<p>—</p>';
+const nativeLanguage=(req,url)=>/^zh\b/i.test(url.searchParams.get('lang')||req.headers['accept-language']||'')?'zh-CN':'en';
+function nativeProjectPage(lang,view,shared=false) {
+  const links=view.tasks.map(task=>{
+    const query=new URLSearchParams(shared?{task:task.id,lang}:{task:task.id,snapshot:view.snapshot,lang});
+    const label=phaseLabel(task.phase,lang);
+    return `<li><a href="${shared?'TASKS.html':'native-task'}?${escapeHtml(query)}">${escapeHtml(`${task.id} · ${task.title}`)}</a> · ${escapeHtml(label)}</li>`;
+  }).join('');
+  return nativePage(lang,view.name,`<ul>${links}</ul>`);
+}
 function nativeTaskPage(lang,task,detail) {
   const copy=nativeCopy[lang];
   const {scope,audit}=detail;
+  const reviewDecision=task.reviewPassed?`<dt>${copy.reviewDecision}</dt><dd>${copy.pass}</dd>`:'';
   const history=audit.map(event=>{
     const changes=event.payload.map(item=>`${item.field}: ${item.value}`);
     const evidence=event.evidence?.map(ref=>`${copy.evidence} · ${ref}`) || [];
     return `<li><time>${escapeHtml(event.at)}</time> · ${escapeHtml(event.type)} · ${escapeHtml(event.actor)}${changes.length||evidence.length?nativeList([...changes,...evidence]):''}</li>`;
   }).join('');
-  return nativePage(lang,`${task.id} · ${task.title}`,`<dl><dt>${copy.phase}</dt><dd>${escapeHtml(task.phase)}</dd><dt>${copy.control}</dt><dd>${escapeHtml(task.control)}</dd><dt>${copy.updated}</dt><dd>${escapeHtml(task.modified_at)}</dd></dl>
+  return nativePage(lang,`${task.id} · ${task.title}`,`<dl><dt>${copy.phase}</dt><dd>${escapeHtml(phaseLabel(task.phase,lang))}</dd>${reviewDecision}<dt>${copy.control}</dt><dd>${escapeHtml(controlLabel(task.control,lang))}</dd><dt>${copy.updated}</dt><dd>${escapeHtml(task.modified_at)}</dd></dl>
     <h2>${copy.scope}</h2><p>${escapeHtml(scope.goal)}</p><h3>${copy.writes}</h3>${nativeList(scope.allowed_writes)}<h3>${copy.exclusions}</h3>${nativeList(scope.exclusions)}<h3>${copy.criteria}</h3>${nativeList(scope.criteria)}
     <h2>${copy.dependencies}</h2>${nativeList(task.dependencyIds)}<h2>${copy.audit}</h2><ol>${history}</ol>`,true);
 }
@@ -292,25 +303,28 @@ export async function startWorkbench({stateDir=defaultStateDir(),port=9999,host=
         if(task){respond(res,200,shareDetail(task),'text/markdown; charset=utf-8',head);return;}
         respond(res,403,{error:'分享只提供去标识化进度，不提供原始资料'},undefined,head);return;
       }
+      if(!owner&&project.backend===nativeBackend&&relative==='TASKS.html') {
+        const view=await snapshot(project),lang=nativeLanguage(req,url),copy=nativeCopy[lang],taskId=url.searchParams.get('task');
+        const html='text/html; charset=utf-8';
+        if(!view.available) {respond(res,503,nativePage(lang,copy.unavailable,`<p>${copy.check}</p>`,!!taskId),html,head);return;}
+        if(!taskId) {respond(res,200,nativeProjectPage(lang,view,true),html,head);return;}
+        const task=view.tasks.find(item=>item.id===taskId);
+        if(!task) {respond(res,404,nativePage(lang,copy.taskUnavailable,`<p>${copy.missing}</p>`,true),html,head);return;}
+        const body=`<dl><dt>${copy.phase}</dt><dd>${escapeHtml(phaseLabel(task.phase,lang))}</dd></dl><h2>${copy.dependencies}</h2>${nativeList(task.dependencyIds)}`;
+        respond(res,200,nativePage(lang,`${task.id} · ${task.title}`,body,true),html,head);return;
+      }
       if(owner&&project.backend===nativeBackend) {
         const html='text/html; charset=utf-8';
         if(!['TASKS.html','native-task'].includes(relative)){respond(res,404,{error:'入口不存在'},undefined,head);return;}
         const taskId=url.searchParams.get('task'), token=url.searchParams.get('snapshot');
-        const requestedLanguage=url.searchParams.get('lang') || req.headers['accept-language'] || '';
-        const lang=/^zh\b/i.test(requestedLanguage)?'zh-CN':'en';
+        const lang=nativeLanguage(req,url);
         const copy=nativeCopy[lang];
         if(relative==='native-task'&&(!taskId || !token || token.length>128)) {
           respond(res,400,nativePage(lang,copy.taskUnavailable,`<p>${copy.open}</p>`,true),html,head);return;
         }
         try {
           const view=await nativeSnapshot(project,relative==='native-task'?token:null);
-          if(relative==='TASKS.html') {
-            const links=view.tasks.map(task=>{
-              const query=new URLSearchParams({task:task.id,snapshot:view.snapshot,lang});
-              return `<li><a href="native-task?${escapeHtml(query)}">${escapeHtml(`${task.id} · ${task.title}`)}</a> · ${escapeHtml(`${task.phase} / ${task.control}`)}</li>`;
-            }).join('');
-            respond(res,200,nativePage(lang,project.name,`<ul>${links}</ul>`),html,head);return;
-          }
+          if(relative==='TASKS.html') {respond(res,200,nativeProjectPage(lang,{...view,name:project.name}),html,head);return;}
           const task=view.tasks.find(item=>item.id===taskId);
           respond(res,task?200:404,task?nativeTaskPage(lang,task,view.details.get(task.id)):nativePage(lang,copy.taskUnavailable,`<p>${copy.missing}</p>`,true),html,head);
         } catch(error) {

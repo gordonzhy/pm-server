@@ -5,11 +5,11 @@ import {loadProjectConfig} from './project-config-v2.mjs';
 import {parse as parseLog,timing} from './task-log.mjs';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { readRepositoryFile } from './testing-dashboard.mjs';
+import { nativePhases, taskPhase } from '../assets/i18n.mjs';
 
 export const statuses = ['待办', '进行中', '待确认', '受阻', '已完成', '已取消'];
 const required = ['id','status','priority','boundary','title','dependencies','executor','created_at','modified_at','detail_path'];
 export const nativeBackend = 'project-files/1';
-const phaseStatus = new Map(Object.entries({proposed:'待办',planned:'待办',executing:'进行中',reviewing:'待确认',accepted:'已完成',closed:'已完成',cancelled:'已取消'}));
 
 export async function hasNativeLedger(root) {
   try {await lstat(path.join(root,'.pm','project.yaml'));return true;}
@@ -51,7 +51,7 @@ export async function nativeSnapshot(project, token=null) {
   const rowsCompatible=model.rows.every(row=>{
     const detail=details.get(row.id);
     return typeof row.id==='string' && row.id && typeof row.title==='string' && typeof row.updated_at==='string' &&
-      phaseStatus.has(row.phase) && ['enabled','paused','revoked'].includes(row.control) &&
+      nativePhases.includes(taskPhase(row.phase)) && ['enabled','paused','revoked'].includes(row.control) &&
       Array.isArray(row.dependencies) && row.dependencies.every(id=>ids.has(id)) &&
       detail?.project_id===result.project_id && detail.scope && Array.isArray(detail.audit);
   });
@@ -59,9 +59,11 @@ export async function nativeSnapshot(project, token=null) {
     throw new Error('pm-cli 返回的任务索引与详情不一致');
   }
   const tasks=model.rows.map(row=>{
-    const lifecycle=phaseStatus.get(row.phase);
-    const status=row.control!=='enabled' && ['待办','进行中','待确认'].includes(lifecycle)?'受阻':lifecycle;
-    return {id:row.id,title:row.title,status,phase:row.phase,control:row.control,modified_at:row.updated_at,
+    const detail=details.get(row.id),candidate=detail.candidates?.find(item=>item.id===row.candidate_id);
+    const reviewPassed=row.phase==='accepted'||Boolean(candidate&&detail.decisions?.some(decision=>
+      decision.id===row.decision_id&&decision.result==='pass'&&decision.candidate_digest===candidate.digest&&decision.scope_revision===row.scope_revision));
+    const phase=taskPhase(row.phase);
+    return {id:row.id,title:row.title,status:phase,phase,control:row.control,modified_at:row.updated_at,reviewPassed,
       priority:'',boundary:'',executor:'',created_at:'',dependencies:`[${row.dependencies.join(',')}]`,dependencyIds:row.dependencies,
       project_id:project.id,key:`${project.id}:${row.id}`};
   });
@@ -148,7 +150,7 @@ export async function projectSnapshot(project) {
   try {
     if(project.backend===nativeBackend) {
       const {snapshot,source_revision,generation,tasks}=await nativeSnapshot(project);
-      return {...project,available:true,loadedAt,snapshot,source_revision,generation,tasks,counts:Object.fromEntries(statuses.map(s=>[s,tasks.filter(t=>t.status===s).length]))};
+      return {...project,available:true,loadedAt,snapshot,source_revision,generation,tasks,counts:Object.fromEntries(nativePhases.map(phase=>[phase,tasks.filter(t=>t.phase===phase).length]))};
     }
     const source=await readRepositoryFile(project.root,project.csvRelative,'utf8');
     const tasks=await Promise.all(taskRows(source).map(async task=>{
